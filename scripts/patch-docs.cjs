@@ -319,48 +319,6 @@ const patchUseLocale = (content) => {
     return printed;
 };
 
-const patchRoutesData = (content) => {
-    let sourceFile = parseSourceFile('.vitepress/theme/composables/routesData.ts', content);
-    sourceFile = ensureNamedImport(sourceFile, 'vitepress', 'withBase');
-    const patchedPaths = new Set();
-    const routePaths = ['/routes.json', '/categories.json'];
-
-    const transformer = (context) => {
-        const visit = (node) => {
-            if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'fetch' && node.arguments.length === 1) {
-                const argument = node.arguments[0];
-                const path = ts.isStringLiteral(argument)
-                    ? argument.text
-                    : ts.isCallExpression(argument) && ts.isIdentifier(argument.expression) && argument.expression.text === 'withBase' && argument.arguments.length === 1 && ts.isStringLiteral(argument.arguments[0])
-                      ? argument.arguments[0].text
-                      : undefined;
-
-                if (routePaths.includes(path)) {
-                    patchedPaths.add(path);
-                    if (ts.isStringLiteral(argument)) {
-                        return ts.factory.updateCallExpression(node, node.expression, node.typeArguments, [ts.factory.createCallExpression(ts.factory.createIdentifier('withBase'), undefined, [argument])]);
-                    }
-                }
-            }
-
-            return ts.visitEachChild(node, visit, context);
-        };
-
-        return (node) => ts.visitNode(node, visit);
-    };
-
-    const transformed = ts.transform(sourceFile, [transformer]).transformed[0];
-    const printed = printSourceFile(transformed);
-    for (const path of routePaths) {
-        expectMatch(printed, new RegExp(`fetch\\(withBase\\(['"]${path}['"]\\)\\)`), `Failed to patch ${path} fetch in routesData.ts`);
-        if (!patchedPaths.has(path)) {
-            fail(`Missing ${path} fetch in routesData.ts`);
-        }
-    }
-    expectMatch(printed, /import\s*\{\s*withBase\s*\}\s*from\s*['"]vitepress['"];?/, 'Failed to add withBase import to routesData.ts');
-    return printed;
-};
-
 const patchNamespaceListScript = (script) => {
     let sourceFile = parseSourceFile('NamespaceList.vue.ts', script);
     sourceFile = ensureNamedImport(sourceFile, 'vitepress', 'withBase');
@@ -588,7 +546,6 @@ const patchNamespaceList = (content) => replaceScriptSetup(content, 'NamespaceLi
 
 writeFile('.vitepress/config/shared.ts', transformSharedConfig(readFile('.vitepress/config/shared.ts').content));
 writeFile('.vitepress/theme/composables/useLocale.ts', patchUseLocale(readFile('.vitepress/theme/composables/useLocale.ts').content));
-writeFile('.vitepress/theme/composables/routesData.ts', patchRoutesData(readFile('.vitepress/theme/composables/routesData.ts').content));
 writeFile('.vitepress/theme/composables/markdown.ts', patchMarkdownComposable(readFile('.vitepress/theme/composables/markdown.ts').content));
 writeFile('.vitepress/theme/components/NamespaceList.vue', patchNamespaceList(readFile('.vitepress/theme/components/NamespaceList.vue').content));
 writeFile('.vitepress/theme/components/NamespaceDetail.vue', patchNamespaceDetail(readFile('.vitepress/theme/components/NamespaceDetail.vue').content));
