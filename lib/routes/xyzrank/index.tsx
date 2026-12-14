@@ -1,9 +1,15 @@
 import { load } from 'cheerio';
 import { renderToString } from 'hono/jsx/dom/server';
+import pMap from 'p-map';
 
-import type { Route } from '@/types';
+import type { DataItem, Route } from '@/types';
+import { ViewType } from '@/types';
+import cache from '@/utils/cache';
 import { getSubPath } from '@/utils/common-utils';
 import got from '@/utils/got';
+import logger from '@/utils/logger';
+import ofetch from '@/utils/ofetch';
+import { getRouteLimit } from '@/utils/route-limit';
 import { parseDate, parseDateStrict } from '@/utils/time';
 
 function parseSourceDate(value: string | undefined) {
@@ -12,10 +18,122 @@ function parseSourceDate(value: string | undefined) {
     }
     return parseDate(value) ?? parseDateStrict(value.replace(/ \(.+\)$/, ''), 'ddd MMM DD YYYY HH:mm:ss [GMT]ZZ');
 }
+
+type EpisodeAudio = Pick<DataItem, 'enclosure_url' | 'enclosure_type' | 'enclosure_length' | 'itunes_duration'>;
+
+type XiaoyuzhouEpisode = {
+    eid: string;
+    title: string;
+    pubDate: string;
+    duration?: number;
+    isPrivateMedia?: boolean;
+    payType?: string;
+    media?: { mimeType?: string; size?: number; source?: { mode?: string; url?: string } };
+};
+
+async function getXiaoyuzhouPageProps(link: string): Promise<{ episode?: XiaoyuzhouEpisode; podcast?: { episodes?: XiaoyuzhouEpisode[] } }> {
+    const html = await ofetch<string>(link, { publicOnly: true, retry: 0, timeout: 8000 });
+    const $ = load(html);
+    const pageData = $('#__NEXT_DATA__').text();
+    const props = pageData && JSON.parse(pageData).props?.pageProps;
+    if (!props) {
+        throw new Error('Missing Xiaoyuzhou page data');
+    }
+    return props;
+}
+
+function getPublicAudio(episode: XiaoyuzhouEpisode): EpisodeAudio | undefined {
+    const { media } = episode;
+    const audioUrl = media?.source?.url;
+    if (episode.isPrivateMedia || (episode.payType && episode.payType !== 'FREE') || media?.source?.mode !== 'PUBLIC' || !audioUrl?.startsWith('https://') || !media.mimeType?.startsWith('audio/')) {
+        return;
+    }
+    return {
+        enclosure_url: audioUrl,
+        enclosure_type: media.mimeType,
+        enclosure_length: media.size,
+        itunes_duration: episode.duration,
+    };
+}
+
+async function getEpisodeAudio(link: string): Promise<EpisodeAudio> {
+    if (!/^https:\/\/www\.xiaoyuzhoufm\.com\/episode\/[a-f0-9]{24}$/.test(link)) {
+        return {};
+    }
+
+    try {
+        return await cache.tryGet(`episode-audio:${link}`, async () => {
+            const { episode } = await getXiaoyuzhouPageProps(link);
+            if (!episode) {
+                throw new Error('Missing Xiaoyuzhou episode data');
+            }
+            return getPublicAudio(episode) ?? {};
+        });
+    } catch (error) {
+        logger.warn(`XYZ Rank could not fetch audio for ${link}: ${error}`);
+        return {};
+    }
+}
+
+async function loadLatestPublicEpisode(link: string) {
+    const { podcast } = await getXiaoyuzhouPageProps(link);
+    if (!Array.isArray(podcast?.episodes)) {
+        throw new TypeError('Missing Xiaoyuzhou podcast episode list');
+    }
+
+    let latest: { eid: string; title: string; pubDate: string; audio: EpisodeAudio } | null = null;
+    let latestTime = -Infinity;
+    for (const episode of podcast.episodes) {
+        const published = parseDate(episode.pubDate);
+        if (!published || published.epochMilliseconds <= latestTime || !/^[a-f0-9]{24}$/.test(episode.eid)) {
+            continue;
+        }
+        const audio = getPublicAudio(episode);
+        if (!audio) {
+            continue;
+        }
+        latest = { eid: episode.eid, title: episode.title, pubDate: episode.pubDate, audio };
+        latestTime = published.epochMilliseconds;
+    }
+    return latest;
+}
+
+async function addLatestEpisode(item: DataItem & { link: string }): Promise<DataItem> {
+    if (!/^https:\/\/www\.xiaoyuzhoufm\.com\/podcast\/[a-f0-9]{24}$/.test(item.link)) {
+        return item;
+    }
+
+    try {
+        const episode = await cache.tryGet(`latest-public-episode:${item.link}`, () => loadLatestPublicEpisode(item.link), undefined, false);
+        if (!episode) {
+            return item;
+        }
+        const episodeLink = `https://www.xiaoyuzhoufm.com/episode/${episode.eid}`;
+        return {
+            ...item,
+            ...episode.audio,
+            guid: `${item.link}:${episode.eid}`,
+            title: `${item.title}｜${episode.title}`,
+            pubDate: parseDate(episode.pubDate),
+            description: `${renderToString(
+                <p>
+                    <a href={episodeLink}>查看单集</a>
+                </p>
+            )}${item.description}`,
+        };
+    } catch (error) {
+        logger.warn(`XYZ Rank could not fetch the latest episode for ${item.link}: ${error}`);
+        return item;
+    }
+}
+
 export const route: Route = {
     path: '/',
     categories: ['multimedia'],
     example: '/xyzrank',
+    view: ViewType.Audios,
+    features: { supportPodcast: true },
+    description: '保留榜单统计，并将可公开播放的单集音频作为播客附件。',
     radar: [
         {
             source: ['xyzrank.com/'],
@@ -63,8 +181,8 @@ export async function handler(ctx) {
         url: categories[category].url,
     });
     const type = categories[category].type;
-    const limit = Number(ctx.req.query('limit') ?? 250);
-    const items = response.data.items.slice(0, limit).map((item, index) => ({
+    const limit = getRouteLimit(ctx, 250);
+    const items: Array<DataItem & { link: string }> = response.data.items.slice(0, limit).map((item, index) => ({
         title: `#${index + 1} ${item.title ?? item.name}`,
         category: [item.primaryGenreName],
         author: item.authorsText,
@@ -118,7 +236,9 @@ export async function handler(ctx) {
     return {
         title: `${$('title').text()} - ${categories[category].title}`,
         link: currentUrl,
-        item: items,
+        item: await pMap(items, type === 'podcasts' ? addLatestEpisode : async (item) => ({ ...item, ...(await getEpisodeAudio(item.link)) }), { concurrency: 4 }),
+        image: $('meta[property="og:image"]').attr('content'),
+        language: 'zh-cn',
         description: $('meta[property="og:description"]').attr('content'),
     };
 }
