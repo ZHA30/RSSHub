@@ -24,6 +24,7 @@ export const route: Route = {
         },
     ],
     name: 'Notifications',
+    description: 'Item titles show the source repository and notification type (e.g. `「owner/repo|issue」`). The repository is also used as the item author, and the notification type as its category.',
     maintainers: ['zhzy0077'],
     handler,
     url: 'github.com/notifications',
@@ -51,8 +52,13 @@ async function handler(ctx) {
         } else if (originUrl.includes('/pulls/')) {
             originUrl = originUrl.replace(/\/pulls\/(\d+)$/, '/pull/$1');
         }
+        const repository = item.repository?.full_name;
+        const type = item.subject.type?.replaceAll(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+        const prefix = [repository, type].filter(Boolean).join('|');
         return {
-            title: item.subject.title,
+            title: prefix ? `「${prefix}」 ${item.subject.title}` : item.subject.title,
+            author: repository || undefined,
+            category: type ? [type] : undefined,
             description: item.subject.title,
             pubDate: parseDate(item.updated_at), // item.updated_at follows ISO 8601.
             guid: item.id,
